@@ -16,6 +16,7 @@ Amazon and Google don't make their assistants work together, so this is a small,
 - **Current information** through Google Search grounding: weather, news, sports scores, recent events. This needs a paid (Tier 1) Gemini API key; see [Costs](#costs).
 - **Fits Alexa's 8-second limit.** A fast primary model with automatic fallback to a second model when the first is busy or slow. "One moment" is spoken while waiting. If an answer still takes too long, say **"what's the answer"** a few seconds later to hear it.
 - **"Say that again"** repeats the last answer. Answers are cleaned of markdown, links and citation markers before being spoken.
+- **Pictures on Echo Show.** On devices with a screen, the answer appears as text next to a picture of what you asked about (a planet, a person, a dog breed, a painting…), taken from Wikipedia. Speakers without a screen just hear the answer. The answer and picture also appear in the Alexa app's activity history.
 
 You can't use "OK Google" as the wake word: Echo devices only respond to Amazon's own wake words. You start every request with "Alexa, ask Google…" (or whatever invocation name you choose).
 
@@ -72,7 +73,8 @@ Caddy gets a Let's Encrypt certificate automatically. The backend only listens o
    - Certificate: *"My development endpoint has a certificate from a trusted certificate authority"*. Then **Save**.
 4. Copy the **Skill ID** from the Endpoint page into `GEMINI_SKILL_ID` in `askgemini.env` and restart the task:
    `Stop-ScheduledTask AskGemini; Start-ScheduledTask AskGemini`.
-5. On the **Test** tab, set testing to **Development**. Type "ask google how far away is jupiter" to try it. It now also works on every Echo signed in to your Amazon account.
+5. For Echo Show screens: go to **Interfaces**, turn on **Alexa Presentation Language**, click **Save**, then **Build skill** again. You can skip this step if you only have speakers without screens.
+6. On the **Test** tab, set testing to **Development**. Type "ask google how far away is jupiter" to try it. It now also works on every Echo signed in to your Amazon account.
 
 ### Changing the invocation name
 
@@ -90,6 +92,8 @@ Then load the new `alexa-skill-model.json` in the JSON Editor and rebuild.
 Alexa's free-text slot type (`AMAZON.SearchQuery`) needs at least one fixed word in front of the slot in every sample utterance, and that word is left out of what the skill receives. So "why is the sky blue" would arrive as "is the sky blue". To keep questions whole, the model has one intent per common opening word (`what`, `why`, `how`, `tell`, …; listed in `skill/carriers.py`), and the backend puts the word back. A catch-all intent with a custom slot type picks up questions that start any other way.
 
 The backend (`skill/app.py`, Flask + the Alexa Skills Kit SDK for Python) sends the question, the last few question/answer pairs and a short system prompt to the Gemini `generateContent` REST API. The system prompt asks for short, plain spoken answers, gives today's date and your location, and tells Gemini to use search for anything that may have changed. The log shows which model answered and what it searched for.
+
+On devices with a screen, Gemini is also asked to name the Wikipedia article that best illustrates its answer, on a last line that isn't spoken (`skill/screen.py`). The backend looks up that article's main image through the Wikipedia API (no key needed), allowing for redirects and falling back to a search. It then sends an APL screen layout with the answer and the picture, along with a card for the Alexa app. When nothing pictureable fits, such as math or weather questions, the screen shows the text alone. The picture lookup adds about half a second and is skipped if it would push the answer past Alexa's time limit.
 
 ## Costs
 
@@ -111,6 +115,7 @@ The backend (`skill/app.py`, Flask + the Alexa Skills Kit SDK for Python) sends 
 | `GEMINI_WAIT` | `6.5` | Seconds before saying "ask me for the answer in a moment" |
 | `GEMINI_FILLER` | `One moment.` | Spoken while waiting (empty for none) |
 | `GEMINI_HISTORY_TURNS` | `6` | Exchanges remembered for follow-ups |
+| `GEMINI_SCREEN_IMAGES` | `1` | Wikipedia pictures on Echo Show screens (`0` for text only) |
 
 ## License
 

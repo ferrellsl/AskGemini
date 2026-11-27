@@ -17,10 +17,13 @@ from flask_ask_sdk.skill_adapter import SkillAdapter
 from ask_sdk_core.api_client import DefaultApiClient
 from ask_sdk_core.dispatch_components import AbstractExceptionHandler, AbstractRequestHandler
 from ask_sdk_core.skill_builder import CustomSkillBuilder
-from ask_sdk_core.utils import get_slot_value, is_intent_name, is_request_type
+from ask_sdk_core.utils import get_slot_value, get_supported_interfaces, is_intent_name, is_request_type
+from ask_sdk_model.interfaces.alexa.presentation.apl import RenderDocumentDirective
 from ask_sdk_model.services.directive import Header, SendDirectiveRequest, SpeakDirective
+from ask_sdk_model.ui import Image as CardImage, StandardCard
 
 from carriers import by_intent
+from screen import APL_DOCUMENT, find_image
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("askgemini")
@@ -33,6 +36,7 @@ WAIT_SECONDS = float(os.getenv("GEMINI_WAIT", "6.5"))
 FILLER = os.getenv("GEMINI_FILLER", "One moment.").strip()
 HOME = os.getenv("HOME_LOCATION", "").strip()
 SKILL_ID = os.getenv("GEMINI_SKILL_ID", "").strip()
+SCREEN_IMAGES = os.getenv("GEMINI_SCREEN_IMAGES", "1").strip() == "1"  # Wikipedia pictures on Echo Show
 HISTORY_TURNS = int(os.getenv("GEMINI_HISTORY_TURNS", "6"))
 FALLBACK = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-flash-lite-latest").strip()
 MODELS = [m for m in (MODEL, FALLBACK) if m]
@@ -43,13 +47,19 @@ CARRIER_FOR_INTENT = by_intent()
 # Said inside an open session, "ask google ..." arrives as part of the question.
 INVOCATION_PREFIX = re.compile(r"^(alexa,?\s+)?(ask|tell|open)\s+(my\s+)?(google|gemini)\s+(to\s+|about\s+|if\s+)?", re.I)
 ANSWER_LATER = re.compile(r"^(what'?s|what is|tell me|give me) (the|that|my) answer\b|^(is it|are you) (ready|done)", re.I)
+IMAGE_LINE = re.compile(r"^\s*IMAGE:\s*(.*?)\s*$", re.I | re.M)
+IMAGE_INSTRUCTION = (
+    " After the answer, add one last line in exactly this form: IMAGE: <title>, where <title> is the "
+    "English Wikipedia article title of the main person, place, thing, creature or work the answer is "
+    "about, so a picture of it can be shown on screen. Write IMAGE: NONE when a picture would not help, "
+    "for example for math, conversions, times, weather, advice or opinions. That line is not read aloud.")
 
 # Answers that took longer than Alexa allows, kept per user until asked for ("what's the answer").
 pending = {}
 pending_lock = threading.Lock()
 
 
-def system_prompt() -> str:
+def system_prompt(want_image=False) -> str:
     where = f" The user lives in {HOME}; assume that location when a question depends on one." if HOME else ""
     return (
         "You are answering questions spoken to an Amazon Echo smart speaker; your reply is read aloud "
@@ -63,10 +73,19 @@ def system_prompt() -> str:
            "change over time: news, recent events, whether someone is alive, deaths, who holds an "
            "office, sports results, weather, prices, schedules, releases and store hours. Never say "
            "'as far as I know' about such things; search instead." if USE_SEARCH else "")
+        + (IMAGE_INSTRUCTION if want_image else "")
     )
 
 
-def ask_gemini(history, question):
+def split_image(text):
+    """Separates the IMAGE: line from Gemini's answer. Returns (answer, subject or None)."""
+    subjects = IMAGE_LINE.findall(text)
+    answer = IMAGE_LINE.sub("", text).strip()
+    subject = subjects[-1].strip(" .\"'") if subjects else ""
+    return answer, (None if not subject or subject.upper() == "NONE" else subject)
+
+
+def ask_gemini(history, question, want_image=False):
     contents = []
     for turn in history:
         contents.append({"role": "user", "parts": [{"text": turn["q"]}]})
@@ -75,7 +94,7 @@ def ask_gemini(history, question):
     gen = {"maxOutputTokens": 2048}
     if THINKING_BUDGET:
         gen["thinkingConfig"] = {"thinkingBudget": int(THINKING_BUDGET)}
-    body = {"systemInstruction": {"parts": [{"text": system_prompt()}]}, "contents": contents, "generationConfig": gen}
+    body = {"systemInstruction": {"parts": [{"text": system_prompt(want_image)}]}, "contents": contents, "generationConfig": gen}
     if USE_SEARCH:
         body["tools"] = [{"google_search": {}}]
     r = None
@@ -126,20 +145,32 @@ def for_speech(text: str) -> str:
 
 
 class Job(threading.Thread):
-    def __init__(self, history, question):
+    """Asks Gemini in the background; on screen devices, then looks up a picture."""
+
+    def __init__(self, history, question, want_image=False):
         super().__init__(daemon=True)
-        self.history, self.question, self.answer = history, question, None
+        self.history, self.question, self.want_image = history, question, want_image
+        self.answer = None          # set as soon as Gemini has answered
+        self.image = None           # {"url", "title"} when a picture was found
+        self.done = threading.Event()
         self.started = time.monotonic()
 
     def run(self):
+        subject = None
         try:
-            self.answer = ask_gemini(self.history, self.question)
+            self.answer, subject = split_image(ask_gemini(self.history, self.question, self.want_image))
         except requests.Timeout:
             self.answer = "Sorry, Gemini took too long to answer."
         except Exception:
             log.exception("Gemini call failed")
             self.answer = "Sorry, I couldn't reach Gemini."
         log.info("A (%.1fs): %s", time.monotonic() - self.started, self.answer[:300])
+        if subject:
+            t = time.monotonic()
+            self.image = find_image(subject, timeout=2.5)
+            log.info("Image for %r (%.1fs): %s", subject, time.monotonic() - t,
+                     self.image["url"] if self.image else "none found")
+        self.done.set()
 
 
 def user_id(handler_input):
@@ -157,15 +188,47 @@ def send_filler(handler_input):
         log.warning("Progressive response failed: %s", e)
 
 
-def reply(handler_input, answer, question):
+def has_screen(handler_input):
+    try:
+        return get_supported_interfaces(handler_input).alexa_presentation_apl is not None
+    except Exception:
+        return False
+
+
+def show(handler_input, answer, question, image):
+    """Speaks the answer; puts it (and the picture) on the screen and in the Alexa app."""
+    text = for_speech(answer)
+    rb = handler_input.response_builder.speak(html.escape(text, quote=False))
+    title = question[:1].upper() + question[1:]
+    if image:
+        rb.set_card(StandardCard(title=title[:100], text=text[:7000],
+                                 image=CardImage(small_image_url=image["url"], large_image_url=image["url"])))
+    else:
+        rb.set_card(StandardCard(title=title[:100], text=text[:7000]))
+    if has_screen(handler_input):
+        rb.add_directive(RenderDocumentDirective(token="answer", document=APL_DOCUMENT, datasources={
+            "answerData": {"question": title, "answer": text,
+                        "image": image["url"] if image else "",
+                        "caption": f"Image: Wikipedia, {image['title']}" if image else ""}}))
+    # Leave the session open without a reprompt: the Echo listens once more for a follow-up,
+    # then closes quietly if nothing is said.
+    return rb.set_should_end_session(False).response
+
+
+def reply(handler_input, answer, question, image=None):
     attrs = handler_input.attributes_manager.session_attributes
     history = attrs.get("history", [])
     history.append({"q": question, "a": answer})
     attrs["history"] = history[-HISTORY_TURNS:]
-    attrs["last"] = answer
-    # Leave the session open without a reprompt: the Echo listens once more for a follow-up,
-    # then closes quietly if nothing is said.
-    return handler_input.response_builder.speak(html.escape(for_speech(answer), quote=False)).set_should_end_session(False).response
+    attrs["last"] = {"q": question, "a": answer, "image": image}
+    return show(handler_input, answer, question, image)
+
+
+def wait_for_image(job):
+    """Waits for the picture lookup only as long as Alexa's time limit allows."""
+    if job.want_image:
+        job.done.wait(timeout=max(0.0, WAIT_SECONDS - (time.monotonic() - job.started)))
+    return job.image
 
 
 def answer_question(handler_input, question):
@@ -180,11 +243,11 @@ def answer_question(handler_input, question):
                     .ask("Say: what's the answer.").response
             with pending_lock:
                 pending.pop(uid, None)
-            return reply(handler_input, job.answer, job.question)
+            return reply(handler_input, job.answer, job.question, job.image)
 
     log.info("Q: %s", question)
     history = handler_input.attributes_manager.session_attributes.get("history", [])
-    job = Job(history, question)
+    job = Job(history, question, want_image=SCREEN_IMAGES and has_screen(handler_input))
     job.start()
     job.join(timeout=1.5)
     if job.answer is None:
@@ -196,7 +259,7 @@ def answer_question(handler_input, question):
         log.info("Answer not ready in time; parked for later")
         return handler_input.response_builder.speak("Gemini is still thinking about that. Say, what's the answer, in a few seconds.") \
             .ask("Say: what's the answer.").response
-    return reply(handler_input, job.answer, question)
+    return reply(handler_input, job.answer, question, wait_for_image(job))
 
 
 class LaunchHandler(AbstractRequestHandler):
@@ -233,7 +296,7 @@ class RepeatHandler(AbstractRequestHandler):
         last = handler_input.attributes_manager.session_attributes.get("last")
         if not last:
             return handler_input.response_builder.speak("There's nothing to repeat yet. What's your question?").ask("What's your question?").response
-        return handler_input.response_builder.speak(html.escape(for_speech(last), quote=False)).set_should_end_session(False).response
+        return show(handler_input, last["a"], last["q"], last.get("image"))
 
 
 class HelpHandler(AbstractRequestHandler):
