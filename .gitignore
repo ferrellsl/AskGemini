@@ -1,0 +1,6 @@
+askgemini.env
+*.log
+*.log.old
+venv/
+__pycache__/
+*.bak*
