@@ -1,6 +1,7 @@
 # AskGemini
 
-An Alexa custom skill that passes your spoken questions to Google Gemini and reads the answer aloud on your Echo:
+An Alexa custom skill that passes your spoken questions to Google Gemini and reads the answer aloud on your Echo.  On Show devices you also get a transcript
+and imagery from Wikipedia:
 
 > **"Alexa, ask Google how far away is Jupiter."**
 > *"Right now, Jupiter is about 474 million miles away from Earth…"*
